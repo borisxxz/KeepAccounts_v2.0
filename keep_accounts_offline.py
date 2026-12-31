@@ -125,7 +125,8 @@ def header(cells: list[str]):
     source = sources[0]
     columns = [find(a) for a in FIELDS[source]]
     serial = find(("交易号", "交易单号", "交易订单号"), optional=True)
-    refunded = find(("成功退款(元)", "成功退款", "退款金额(元)"), optional=True)
+    refunded = find(("成功退款(元)", "成功退款", "退款金额(元)", "退款金额",
+                     "已退款金额(元)", "已退款金额", "成功退款金额(元)", "成功退款金额"), optional=True)
     return source, columns, serial, refunded
 
 
@@ -208,6 +209,17 @@ def set_row(sheet, values):
     sheet.append(row)
 
 
+def classified(entries):
+    seen = Counter(r.key() for r in entries if r.key() is not None)
+    similar = Counter(r.fingerprint() for r in entries)
+    incomplete = {r.fingerprint() for r in entries if r.key() is None}
+    for row in entries:
+        direction, action, note = classify(row)
+        if seen[row.key()] > 1 or (row.fingerprint() in incomplete and similar[row.fingerprint()] > 1):
+            direction, action, note = 0, REVIEW, "重复交易号或无编号的相似记录"
+        yield row, direction, action, note
+
+
 def make_workbook(entries):
     from openpyxl import Workbook
 
@@ -220,14 +232,8 @@ def make_workbook(entries):
                      "金额", "逻辑1", "逻辑2", "乘后金额", "处理", "依据"])
     set_row(pending, ["明细行号", "来源", "原因"])
     set_row(summary, ["年月", "来源", "流入", "流出", "净流入", "计入笔数", "不计入笔数", "待核对笔数"])
-    seen = Counter(r.key() for r in entries if r.key() is not None)
-    similar = Counter(r.fingerprint() for r in entries)
-    incomplete = {r.fingerprint() for r in entries if r.key() is None}
     stats = defaultdict(lambda: [0, 0, 0, 0, 0])
-    for line, row in enumerate(entries, 2):
-        direction, action, note = classify(row)
-        if seen[row.key()] > 1 or (row.fingerprint() in incomplete and similar[row.fingerprint()] > 1):
-            direction, action, note = 0, REVIEW, "重复交易号或无编号的相似记录"
+    for line, (row, direction, action, note) in enumerate(classified(entries), 2):
         signed = row.cents * direction
         if action == REVIEW:
             set_row(pending, [line, row.source, note])
@@ -268,7 +274,7 @@ def local_path(path):
     return Path(path)
 
 
-def export(paths, output):
+def export(paths, output, *, template=None):
     if not 1 <= len(paths) <= 2:
         raise LedgerError("请选择一份 CSV，或各选一份微信和支付宝 CSV。")
     dest = local_path(output)
@@ -290,12 +296,28 @@ def export(paths, output):
         entries.extend(data)
     if len(entries) > MAX_ROWS:
         raise LedgerError("单次最多导入 30,000 行，请分批处理。")
-    book, counts = make_workbook(entries)
     scratch = None
     try:
         with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as tmp:
             scratch = Path(tmp.name)
-            book.save(tmp)
+            if template is None:
+                book, counts = make_workbook(entries)
+                try:
+                    book.save(tmp)
+                finally:
+                    book.close()
+            else:
+                from keep_accounts_template import append_copy, TemplateError
+                source = local_path(template)
+                if source.suffix.lower() != ".xlsx" or source.is_symlink() or not stat.S_ISREG(source.stat().st_mode):
+                    raise LedgerError("请选择本机的普通 .xlsx 源数据模板。")
+                try:
+                    counts = append_copy(source, classified(entries), tmp)
+                except TemplateError as exc:
+                    raise LedgerError(str(exc)) from None
+                except Exception:
+                    # Never include worksheet contents, filenames or low-level XML errors.
+                    raise LedgerError("模板不兼容或无法写入。请核对明细表头、文件格式、重复记录和可用空间。") from None
         if os.name == "nt":
             os.rename(scratch, dest)  # On Windows rename refuses an existing destination.
         else:
@@ -303,26 +325,35 @@ def export(paths, output):
     finally:
         if scratch is not None:
             scratch.unlink(missing_ok=True)
-        book.close()
     return counts
 
 
-def choose(dialog):
+def choose(dialog, *, template_mode=False):
     paths = dialog.askopenfilenames(title="选择一份或两份不同来源的账单",
                                     filetypes=[("CSV 账单", "*.csv")])
     if not paths:
         return None
-    output = dialog.asksaveasfilename(title="新建汇总工作簿", defaultextension=".xlsx",
+    if template_mode:
+        template = dialog.askopenfilename(title="选择 v2.0 源数据模板（只读）",
+                                          filetypes=[("Excel 工作簿", "*.xlsx")])
+        if not template:
+            return None
+    output = dialog.asksaveasfilename(title="新建模板副本" if template_mode else "新建汇总工作簿",
+                                      defaultextension=".xlsx",
                                       filetypes=[("Excel 工作簿", "*.xlsx")])
-    return (paths, output) if output else None
+    if not output:
+        return None
+    return (paths, output, template) if template_mode else (paths, output)
 
 
-def main():
+def main(*, template_mode=False):
     parser = argparse.ArgumentParser(description="合并本地导出的账单，仅生成新的工作簿。")
     parser.add_argument("csv", nargs="*", help="微信或支付宝交易明细 CSV")
     parser.add_argument("-o", "--output", help="尚不存在的 .xlsx 路径")
+    parser.add_argument("--template", help="只读的 v2.0 源数据模板，结果写入新副本")
     args = parser.parse_args()
-    gui = not (args.csv or args.output)
+    gui = not (args.csv or args.output or args.template)
+    template = args.template
     root = None
     try:
         if gui:
@@ -334,20 +365,27 @@ def main():
             try:
                 root = tk.Tk()
                 root.withdraw()
-                picked = choose(filedialog)
+                picked = choose(filedialog, template_mode=template_mode)
                 if not picked:
                     root.destroy()
                     return 0
-                paths, output = picked
+                if template_mode:
+                    paths, output, template = picked
+                else:
+                    paths, output = picked
             except tk.TclError:
                 print("当前环境无法打开文件选择器，请使用命令行参数。")
                 return 1
         else:
             if not args.csv or not args.output:
                 raise LedgerError("命令行必须同时给出 CSV 和 -o 新文件路径。")
+            if template_mode and not template:
+                raise LedgerError("模板入口还须给出 --template 指定只读源数据账本。")
             paths, output = args.csv, args.output
-        included, skipped, pending = export(paths, output)
+        included, skipped, pending = export(paths, output, template=template)
         text = f"新工作簿已生成。计入 {included} 笔，不计入 {skipped} 笔，待核对 {pending} 笔。"
+        if template:
+            text += " 仅统计本次追加，原账本未改动。请在新副本核对月份、类别和图表范围。"
         code = 0
     except LedgerError as exc:
         text, code = str(exc), 1
