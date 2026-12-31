@@ -1,0 +1,370 @@
+"""Merge explicitly selected WeChat / Alipay CSV exports into a new local workbook."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import os
+import re
+import stat
+import tempfile
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+MAX_BYTES = 20 * 1024 * 1024
+MAX_ROWS = 30_000
+FIELDS = {
+    "微信": (
+        ("交易时间",), ("收/支",), ("当前状态",), ("交易类型",),
+        ("交易对方",), ("商品",), ("金额(元)", "金额"),
+    ),
+    "支付宝": (
+        ("交易创建时间", "交易时间"), ("收/支",), ("交易状态",), ("交易分类", "类型"),
+        ("交易对方",), ("商品名称", "商品说明", "商品"), ("金额(元)", "金额"),
+    ),
+}
+COMPLETE = {"交易成功", "支付成功", "已支付", "收款成功", "已收款", "已存入零钱", "对方已收钱"}
+IGNORE = {"提现已到账", "已全额退款", "已退款", "退款成功", "还款成功", "交易关闭", "支付失败", "已关闭"}
+DIRECTION = {"收入": 1, "支出": -1}
+HANDLED = "计入"
+SKIP = "不计入"
+REVIEW = "待核对"
+
+
+class LedgerError(ValueError):
+    """A safe diagnostic that contains no filenames, transaction values or IDs."""
+
+
+@dataclass(frozen=True)
+class Entry:
+    source: str
+    moment: datetime
+    direction: str
+    status: str
+    category: str
+    partner: str
+    item: str
+    cents: int
+    serial: str
+    partial: bool
+
+    def fingerprint(self):
+        return self.source, self.moment, self.cents, self.partner, self.item, self.direction
+
+    def key(self):
+        return None if self.serial in {"", "/", "-"} else (self.source, self.serial)
+
+
+def classify(row: Entry) -> tuple[int, str, str]:
+    """Return cash-flow sign, inclusion state and an explanation. Never infer investment returns."""
+    if row.partial:
+        return 0, REVIEW, "存在退款金额"
+    if row.status in IGNORE:
+        return 0, SKIP, "退款、还款、提现或未成交"
+    if row.status not in COMPLETE:
+        return 0, REVIEW, "交易状态尚未确认"
+    if row.direction in {"不计收支", "不计入收支", "/"}:
+        return 0, SKIP, "账单明示中性交易"
+
+    explicit = DIRECTION.get(row.direction)
+    if explicit is None:
+        return 0, REVIEW, "缺少明确收支方向"
+    if row.source == "支付宝" and row.category in {"投资理财", "理财", "基金"}:
+        # The description may veto an inconsistent sign, but can never supply a missing one.
+        expected = {
+            "买入": -1, "基金买入": -1, "卖出": 1, "基金卖出": 1,
+            "收益发放": 1, "现金分红": 1,
+        }.get(row.item)
+        if expected != explicit:
+            return 0, REVIEW, "理财动作未明确或与收支方向冲突"
+        return explicit, HANDLED, "账单方向与理财动作一致"
+    return explicit, HANDLED, "按账单收支方向"
+
+
+def amount(text: str) -> int:
+    value = re.sub(r"^[¥￥]\s*", "", text.strip())
+    if not re.fullmatch(r"(?:[0-9]{1,10}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.[0-9]{1,2})?", value):
+        raise ValueError
+    total = int(Decimal(value.replace(",", "")) * 100)
+    if total >= 10**12:
+        raise ValueError
+    return total
+
+
+def parse_date(text: str) -> datetime:
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            day = datetime.strptime(text.replace("/", "-"), fmt)
+            if day.year >= 1900:
+                return day
+        except ValueError:
+            continue
+    raise ValueError
+
+
+def header(cells: list[str]):
+    names = [s.strip().replace("（", "(").replace("）", ")") for s in cells]
+    sources = [name for name, spec in FIELDS.items() if spec[2][0] in names]
+    if "收/支" not in names or not sources:
+        return None
+    if len(sources) != 1:
+        raise LedgerError("同一表头出现两种来源，无法判断。")
+
+    def find(aliases, *, optional=False):
+        positions = [i for i, label in enumerate(names) if label in aliases]
+        if not positions and optional:
+            return None
+        if len(positions) != 1:
+            raise LedgerError("表头缺少必要列或存在重复列，请确认导出格式。")
+        return positions[0]
+
+    source = sources[0]
+    columns = [find(a) for a in FIELDS[source]]
+    serial = find(("交易号", "交易单号", "交易订单号"), optional=True)
+    refunded = find(("成功退款(元)", "成功退款", "退款金额(元)"), optional=True)
+    return source, columns, serial, refunded
+
+
+def parse_csv(content: bytes):
+    if len(content) > MAX_BYTES:
+        raise LedgerError("单个文件请控制在 20 MiB 以内。")
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = content.decode("gb18030")
+        except UnicodeDecodeError:
+            raise LedgerError("请使用 UTF-8 或 GB18030 编码的 CSV。") from None
+    reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+    layout = None
+    entries = []
+    end = False
+    width = None
+    for cells in reader:
+        if not any(s.strip() for s in cells):
+            continue
+        if layout is None:
+            if reader.line_num > 60:
+                break
+            layout = header(cells)
+            if layout:
+                width = len(cells)
+            continue
+        source, columns, serial, refunded = layout
+        fields = [s.strip() for s in cells]
+        if source == "支付宝" and entries and not any(fields[1:]):
+            count = re.fullmatch(r"共\s*(\d{1,8})\s*笔(?:记录)?[。.]*", fields[0])
+            if not count:
+                count = re.fullmatch(r"交易总笔数\s*[:：]\s*(\d{1,8})\s*笔?", fields[0])
+            if count:
+                if int(count[1]) != len(entries):
+                    raise LedgerError("账单声明的笔数与明细不符，请核对导出文件。")
+                end = True
+                continue
+            if re.fullmatch(r"-{4,}", fields[0]) or (end and re.fullmatch(
+                r"(?:收入|支出|不计收支|其他)\s*[:：]\s*[0-9,.\s笔元￥¥]+", fields[0]
+            )):
+                end = True
+                continue
+        if end:
+            raise LedgerError("统计尾行后仍有记录，请分开导出后重试。")
+        if len(fields) != width:
+            raise LedgerError(f"{source}第 {reader.line_num} 行列数与表头不符。")
+        try:
+            when, direction, status, category, partner, item, money = [fields[i] for i in columns]
+            if any(len(v.encode("utf-16-le")) > 65534 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", v)
+                   for v in (direction, status, category, partner, item)):
+                raise ValueError
+            refund = fields[refunded] if refunded is not None else ""
+            entries.append(Entry(
+                source, parse_date(when), direction, status, category, partner, item,
+                amount(money), fields[serial] if serial is not None else "",
+                refund not in ("", "-", "/") and amount(refund) > 0,
+            ))
+        except (IndexError, ValueError):
+            raise LedgerError(f"{source}第 {reader.line_num} 行格式异常，请检查日期、金额和列数。") from None
+        if len(entries) > MAX_ROWS:
+            raise LedgerError("单次最多导入 30,000 行，请分批处理。")
+    if not layout or not entries:
+        raise LedgerError("没有找到支持的表头和明细记录。")
+    return entries
+
+
+def set_row(sheet, values):
+    from openpyxl.cell import Cell
+
+    row = []
+    for value in values:
+        if isinstance(value, str):
+            cell = Cell(sheet, value=value)
+            cell.data_type = "s"  # Never let a description or merchant become a formula.
+            row.append(cell)
+        else:
+            row.append(value)
+    sheet.append(row)
+
+
+def make_workbook(entries):
+    from openpyxl import Workbook
+
+    book = Workbook()
+    detail = book.active
+    detail.title = "明细"
+    summary = book.create_sheet("按月汇总")
+    pending = book.create_sheet(REVIEW)
+    set_row(detail, ["交易时间", "月份", "来源", "收/支", "支付状态", "类型", "交易对方", "商品",
+                     "金额", "逻辑1", "逻辑2", "乘后金额", "处理", "依据"])
+    set_row(pending, ["明细行号", "来源", "原因"])
+    set_row(summary, ["年月", "来源", "流入", "流出", "净流入", "计入笔数", "不计入笔数", "待核对笔数"])
+    seen = Counter(r.key() for r in entries if r.key() is not None)
+    similar = Counter(r.fingerprint() for r in entries)
+    incomplete = {r.fingerprint() for r in entries if r.key() is None}
+    stats = defaultdict(lambda: [0, 0, 0, 0, 0])
+    for line, row in enumerate(entries, 2):
+        direction, action, note = classify(row)
+        if seen[row.key()] > 1 or (row.fingerprint() in incomplete and similar[row.fingerprint()] > 1):
+            direction, action, note = 0, REVIEW, "重复交易号或无编号的相似记录"
+        signed = row.cents * direction
+        if action == REVIEW:
+            set_row(pending, [line, row.source, note])
+        time = row.moment
+        set_row(detail, [
+            time, time.month, row.source, row.direction, row.status, row.category, row.partner,
+            row.item, Decimal(row.cents) / 100, direction, int(action == HANDLED),
+            Decimal(signed) / 100, action, note,
+        ])
+        for key in ((time.strftime("%Y-%m"), row.source), ("合计", "全部")):
+            totals = stats[key]
+            totals[0] += max(0, signed)
+            totals[1] += max(0, -signed)
+            totals[{HANDLED: 2, SKIP: 3, REVIEW: 4}[action]] += 1
+
+    for (month, source), (credit, debit, included, skipped, uncertain) in sorted(stats.items()):
+        if max(credit, debit) >= 10**15:
+            raise LedgerError("累计金额超出 Excel 可精确显示的范围，请拆分批次。")
+        values = [Decimal(n) / 100 for n in (credit, debit, credit - debit)]
+        set_row(summary, [month, source, *values, included, skipped, uncertain])
+    for page in (detail, summary, pending):
+        page.freeze_panes = "A2"
+        page.auto_filter.ref = page.dimensions
+        page.column_dimensions["A"].width = 22
+    for key in ("G", "H", "N"):
+        detail.column_dimensions[key].width = 36
+    pending.column_dimensions["C"].width = 42
+    for sheet, cols in ((detail, (9, 12)), (summary, (3, 4, 5))):
+        for col in cols:
+            for row_number in range(2, sheet.max_row + 1):
+                sheet.cell(row_number, col).number_format = "#,##0.00"
+    return book, stats["合计", "全部"][2:]
+
+
+def local_path(path):
+    if re.match(r"^[\\/]{2}", str(path)):
+        raise LedgerError("请选择本机的普通文件。")
+    return Path(path)
+
+
+def export(paths, output):
+    if not 1 <= len(paths) <= 2:
+        raise LedgerError("请选择一份 CSV，或各选一份微信和支付宝 CSV。")
+    dest = local_path(output)
+    if dest.suffix.lower() != ".xlsx":
+        raise LedgerError("输出必须为新的 .xlsx 文件。")
+    if os.path.lexists(dest):
+        raise LedgerError("目标已存在，请另选新文件名。")
+    entries, sources = [], set()
+    for raw in paths:
+        p = local_path(raw)
+        if p.suffix.lower() != ".csv" or p.is_symlink() or not stat.S_ISREG(p.stat().st_mode):
+            raise LedgerError("只接受本机普通 CSV 文件。")
+        with p.open("rb") as stream:
+            data = parse_csv(stream.read(MAX_BYTES + 1))
+        source = data[0].source
+        if source in sources:
+            raise LedgerError("同一来源请只选择一份，避免重复计入。")
+        sources.add(source)
+        entries.extend(data)
+    if len(entries) > MAX_ROWS:
+        raise LedgerError("单次最多导入 30,000 行，请分批处理。")
+    book, counts = make_workbook(entries)
+    scratch = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as tmp:
+            scratch = Path(tmp.name)
+            book.save(tmp)
+        if os.name == "nt":
+            os.rename(scratch, dest)  # On Windows rename refuses an existing destination.
+        else:
+            os.link(scratch, dest)
+    finally:
+        if scratch is not None:
+            scratch.unlink(missing_ok=True)
+        book.close()
+    return counts
+
+
+def choose(dialog):
+    paths = dialog.askopenfilenames(title="选择一份或两份不同来源的账单",
+                                    filetypes=[("CSV 账单", "*.csv")])
+    if not paths:
+        return None
+    output = dialog.asksaveasfilename(title="新建汇总工作簿", defaultextension=".xlsx",
+                                      filetypes=[("Excel 工作簿", "*.xlsx")])
+    return (paths, output) if output else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="合并本地导出的账单，仅生成新的工作簿。")
+    parser.add_argument("csv", nargs="*", help="微信或支付宝交易明细 CSV")
+    parser.add_argument("-o", "--output", help="尚不存在的 .xlsx 路径")
+    args = parser.parse_args()
+    gui = not (args.csv or args.output)
+    root = None
+    try:
+        if gui:
+            try:
+                import tkinter as tk
+                from tkinter import filedialog, messagebox
+            except ImportError:
+                raise LedgerError("文件选择需要 Tk，请改用命令行参数。") from None
+            try:
+                root = tk.Tk()
+                root.withdraw()
+                picked = choose(filedialog)
+                if not picked:
+                    root.destroy()
+                    return 0
+                paths, output = picked
+            except tk.TclError:
+                print("当前环境无法打开文件选择器，请使用命令行参数。")
+                return 1
+        else:
+            if not args.csv or not args.output:
+                raise LedgerError("命令行必须同时给出 CSV 和 -o 新文件路径。")
+            paths, output = args.csv, args.output
+        included, skipped, pending = export(paths, output)
+        text = f"新工作簿已生成。计入 {included} 笔，不计入 {skipped} 笔，待核对 {pending} 笔。"
+        code = 0
+    except LedgerError as exc:
+        text, code = str(exc), 1
+    except ImportError:
+        text, code = "缺少 openpyxl，请在本机 Python 环境中准备此依赖。", 1
+    except FileExistsError:
+        text, code = "目标已存在，请另选新文件名。", 1
+    except (OSError, csv.Error, ValueError, OverflowError):
+        text, code = "文件读写失败，请检查导出格式、目录与可用空间。原文件不会被替换。", 1
+    if root is not None:
+        try:
+            (messagebox.showerror if code else messagebox.showinfo)("离线账单汇总", text)
+        finally:
+            root.destroy()
+    print(text)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
