@@ -8,6 +8,7 @@ import io
 import os
 import re
 import stat
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -177,7 +178,7 @@ def parse_csv(content: bytes):
             raise LedgerError(f"{source}第 {reader.line_num} 行列数与表头不符。")
         try:
             when, direction, status, category, partner, item, money = [fields[i] for i in columns]
-            if any(len(v.encode("utf-16-le")) > 65534 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", v)
+            if any(len(v.encode("utf-16-le")) > 65534 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", v)
                    for v in (direction, status, category, partner, item)):
                 raise ValueError
             refund = fields[refunded] if refunded is not None else ""
@@ -328,26 +329,44 @@ def export(paths, output, *, template=None):
     return counts
 
 
-def choose(dialog, *, template_mode=False):
+def choose(dialog, *, template_mode=False, initial_dir=None):
+    directory = {"initialdir": str(initial_dir)} if initial_dir else {}
     paths = dialog.askopenfilenames(title="选择一份或两份不同来源的账单",
-                                    filetypes=[("CSV 账单", "*.csv")])
+                                    filetypes=[("CSV 账单", "*.csv")], **directory)
     if not paths:
         return None
+    selected_dir = str(Path(paths[0]).parent)
     if template_mode:
         template = dialog.askopenfilename(title="选择 v2.0 源数据模板（只读）",
-                                          filetypes=[("Excel 工作簿", "*.xlsx")])
+                                          filetypes=[("Excel 工作簿", "*.xlsx")], initialdir=selected_dir)
         if not template:
             return None
     output = dialog.asksaveasfilename(title="新建模板副本" if template_mode else "新建汇总工作簿",
                                       defaultextension=".xlsx",
+                                      initialdir=selected_dir, confirmoverwrite=False,
                                       filetypes=[("Excel 工作簿", "*.xlsx")])
     if not output:
         return None
     return (paths, output, template) if template_mode else (paths, output)
 
 
-def main(*, template_mode=False):
-    parser = argparse.ArgumentParser(description="合并本地导出的账单，仅生成新的工作簿。")
+class InputParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's default error may echo an entire filename or a pasted value.
+        self.exit(2, "命令行参数有误，请用 --help 查看用法。\n")
+
+
+def configure_console():
+    # Keep the caller's encoding when redirecting to legacy Windows programs.
+    # A status message must not raise after a workbook was successfully saved.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
+
+
+def main(*, template_mode=False, initial_dir=None, window_factory=None):
+    configure_console()
+    parser = InputParser(description="合并本地导出的账单，仅生成新的工作簿。", allow_abbrev=False)
     parser.add_argument("csv", nargs="*", help="微信或支付宝交易明细 CSV")
     parser.add_argument("-o", "--output", help="尚不存在的 .xlsx 路径")
     parser.add_argument("--template", help="只读的 v2.0 源数据模板，结果写入新副本")
@@ -363,9 +382,9 @@ def main(*, template_mode=False):
             except ImportError:
                 raise LedgerError("文件选择需要 Tk，请改用命令行参数。") from None
             try:
-                root = tk.Tk()
+                root = (window_factory or tk.Tk)()
                 root.withdraw()
-                picked = choose(filedialog, template_mode=template_mode)
+                picked = choose(filedialog, template_mode=template_mode, initial_dir=initial_dir)
                 if not picked:
                     root.destroy()
                     return 0

@@ -2,3 +2,8 @@
 *.xlsx
 *.part
 __pycache__/
+*.exe
+*.zip
+/build/
+/dist/
+/.venv/
