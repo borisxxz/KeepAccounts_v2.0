@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import io
 import os
 import re
 import stat
 import sys
 import tempfile
+import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
@@ -131,17 +133,22 @@ def header(cells: list[str]):
     return source, columns, serial, refunded
 
 
-def parse_csv(content: bytes):
+def parse_csv(content: bytes, *, already_read=0):
     if len(content) > MAX_BYTES:
         raise LedgerError("单个文件请控制在 20 MiB 以内。")
-    try:
-        text = content.decode("utf-8-sig")
-    except UnicodeDecodeError:
+    # Decode incrementally. Keep just the bounded input bytes for an encoding
+    # retry, not another full Unicode copy and a second in-memory text buffer.
+    for encoding in ("utf-8-sig", "gb18030"):
         try:
-            text = content.decode("gb18030")
+            with io.TextIOWrapper(io.BytesIO(content), encoding=encoding, newline="") as stream:
+                return read_entries(stream, already_read)
         except UnicodeDecodeError:
-            raise LedgerError("请使用 UTF-8 或 GB18030 编码的 CSV。") from None
-    reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+            continue
+    raise LedgerError("请使用 UTF-8 或 GB18030 编码的 CSV。")
+
+
+def read_entries(stream, already_read):
+    reader = csv.reader(stream, strict=True)
     layout = None
     entries = []
     end = False
@@ -189,7 +196,7 @@ def parse_csv(content: bytes):
             ))
         except (IndexError, ValueError):
             raise LedgerError(f"{source}第 {reader.line_num} 行格式异常，请检查日期、金额和列数。") from None
-        if len(entries) > MAX_ROWS:
+        if already_read + len(entries) > MAX_ROWS:
             raise LedgerError("单次最多导入 30,000 行，请分批处理。")
     if not layout or not entries:
         raise LedgerError("没有找到支持的表头和明细记录。")
@@ -202,7 +209,23 @@ def set_row(sheet, values):
     row = []
     for value in values:
         if isinstance(value, str):
+            # XML line endings are normalized by readers. Emit one line break
+            # for CRLF even on Windows, where the XML writer translates LF.
+            value = value.replace("\r\n", "\n").replace("\r", "\n")
             cell = Cell(sheet, value=value)
+            if "_x" in value:
+                from openpyxl.cell.rich_text import CellRichText
+                from keep_accounts_template import literal_parts
+
+                parts = literal_parts(value)
+                if len(parts) > 1:
+                    if hasattr(CellRichText, "to_tree"):
+                        cell.value = CellRichText(parts)
+                    else:
+                        # openpyxl 3.1.0–2 cannot write runs without lxml.
+                        # Excel's escaped underscores may expand a valid 32767-
+                        # character string. Do not truncate the encoded form.
+                        cell._value = "x005F_".join(parts)
             cell.data_type = "s"  # Never let a description or merchant become a formula.
             row.append(cell)
         else:
@@ -259,19 +282,29 @@ def make_workbook(entries):
         page.freeze_panes = "A2"
         page.auto_filter.ref = page.dimensions
         page.column_dimensions["A"].width = 22
+        page.column_dimensions["B"].width = 12
+    for key in ("C", "D", "E", "F", "M"):
+        detail.column_dimensions[key].width = 15
     for key in ("G", "H", "N"):
         detail.column_dimensions[key].width = 36
+    for key in ("F", "G", "H"):
+        summary.column_dimensions[key].width = 15
     pending.column_dimensions["C"].width = 42
-    for sheet, cols in ((detail, (9, 12)), (summary, (3, 4, 5))):
-        for col in cols:
-            for row_number in range(2, sheet.max_row + 1):
-                sheet.cell(row_number, col).number_format = "#,##0.00"
+    # Leave room for sign, grouping and cents, including the 15-digit total.
+    for sheet, cols, width in ((detail, "IL", 21), (summary, "CDE", 25)):
+        for key in cols:
+            sheet.column_dimensions[key].width = width
+            for cell in sheet[key][1:]:
+                cell.number_format = "#,##0.00"
     return book, stats["合计", "全部"][2:]
 
 
 def local_path(path):
     if re.match(r"^[\\/]{2}", str(path)):
         raise LedgerError("请选择本机的普通文件。")
+    # Path would silently strip a trailing separator or "/." from a filename.
+    if os.path.basename(path) in {"", ".", ".."}:
+        raise LedgerError("路径必须以文件名结尾，请检查末尾的目录分隔符。")
     return Path(path)
 
 
@@ -283,24 +316,29 @@ def export(paths, output, *, template=None):
         raise LedgerError("输出必须为新的 .xlsx 文件。")
     if os.path.lexists(dest):
         raise LedgerError("目标已存在，请另选新文件名。")
+    if not dest.parent.is_dir():
+        raise LedgerError("保存目录不存在或无法访问，请选择已有的本机目录。")
     entries, sources = [], set()
     for raw in paths:
         p = local_path(raw)
         if p.suffix.lower() != ".csv" or p.is_symlink() or not stat.S_ISREG(p.stat().st_mode):
             raise LedgerError("只接受本机普通 CSV 文件。")
         with p.open("rb") as stream:
-            data = parse_csv(stream.read(MAX_BYTES + 1))
+            data = parse_csv(stream.read(MAX_BYTES + 1), already_read=len(entries))
         source = data[0].source
         if source in sources:
             raise LedgerError("同一来源请只选择一份，避免重复计入。")
         sources.add(source)
         entries.extend(data)
-    if len(entries) > MAX_ROWS:
-        raise LedgerError("单次最多导入 30,000 行，请分批处理。")
     scratch = None
     try:
-        with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as tmp:
+        with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as tmp, \
+                warnings.catch_warnings():
             scratch = Path(tmp.name)
+            # Older openpyxl versions call utcnow() when reading or saving a
+            # workbook. Do not expose a local dependency path in our receipt.
+            warnings.filterwarnings("ignore", message=r"datetime\.datetime\.utcnow\(\) is deprecated",
+                                    category=DeprecationWarning, module=r"^openpyxl\.")
             if template is None:
                 book, counts = make_workbook(entries)
                 try:
@@ -356,26 +394,42 @@ class InputParser(argparse.ArgumentParser):
         self.exit(2, "命令行参数有误，请用 --help 查看用法。\n")
 
 
+class SinglePath(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        # A CSV such as "-orders.csv" can be parsed as an attached -o value.
+        # Never let a later option hide that mistake and import only the other CSV.
+        if getattr(namespace, self.dest) is not None:
+            parser.exit(2, "输出路径和模板各只能指定一次。文件名以 - 开头时，请使用完整路径。\n")
+        setattr(namespace, self.dest, values)
+
+
 def configure_console():
-    # Keep the caller's encoding when redirecting to legacy Windows programs.
-    # A status message must not raise after a workbook was successfully saved.
+    # Help and syntax errors can exit before parse_args returns. Respect the
+    # end of options so a positional filename cannot change the encoding.
+    argv = sys.argv[1:]
+    options = argv[:argv.index("--")] if "--" in argv else argv
+    utf8 = "--utf8" in options
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
-            stream.reconfigure(errors="backslashreplace")
+            # Unencodable messages must not turn a successful export into a failure.
+            encoding = "utf-8" if utf8 and not stream.isatty() else None
+            stream.reconfigure(encoding=encoding, errors="backslashreplace")
 
 
 def main(*, template_mode=False, initial_dir=None, window_factory=None):
     configure_console()
-    parser = InputParser(description="合并本地导出的账单，仅生成新的工作簿。", allow_abbrev=False)
+    parser = InputParser(description="合并本地导出的账单，仅生成新的工作簿。", allow_abbrev=False,
+                         epilog="文件名以 - 开头时请使用完整路径。也可先写全部选项，再用 -- 分隔后面的 CSV 文件名。")
     parser.add_argument("csv", nargs="*", help="微信或支付宝交易明细 CSV")
-    parser.add_argument("-o", "--output", help="尚不存在的 .xlsx 路径")
-    parser.add_argument("--template", help="只读的 v2.0 源数据模板，结果写入新副本")
+    parser.add_argument("-o", "--output", action=SinglePath, help="尚不存在的 .xlsx 路径")
+    parser.add_argument("--template", action=SinglePath, help="只读的 v2.0 源数据模板，结果写入新副本")
+    parser.add_argument("--utf8", action="store_true", help="重定向时用 UTF-8 输出提示和错误")
     args = parser.parse_args()
-    gui = not (args.csv or args.output or args.template)
     template = args.template
     root = None
     try:
-        if gui:
+        # An empty path supplied by a script must not open a blocking picker.
+        if len(sys.argv) == 1:
             try:
                 import tkinter as tk
                 from tkinter import filedialog, messagebox
@@ -412,8 +466,14 @@ def main(*, template_mode=False, initial_dir=None, window_factory=None):
         text, code = "缺少 openpyxl，请在本机 Python 环境中准备此依赖。", 1
     except FileExistsError:
         text, code = "目标已存在，请另选新文件名。", 1
-    except (OSError, csv.Error, ValueError, OverflowError):
-        text, code = "文件读写失败，请检查导出格式、目录与可用空间。原文件不会被替换。", 1
+    except (FileNotFoundError, NotADirectoryError):
+        text, code = "找不到文件或目录，请核对本机路径后重试。", 1
+    except (OSError, csv.Error, ValueError, OverflowError) as exc:
+        if getattr(exc, "winerror", None) in (123, 206) or getattr(exc, "errno", None) == errno.ENAMETOOLONG:
+            text = "路径无效或过长，请检查文件名或改用较短的本机路径。"
+        else:
+            text = "文件读写失败，请检查导出格式、目录与可用空间。原文件不会被替换。"
+        code = 1
     if root is not None:
         try:
             (messagebox.showerror if code else messagebox.showinfo)("离线账单汇总", text)

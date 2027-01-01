@@ -69,6 +69,40 @@ class LedgerCases(unittest.TestCase):
         r = app.parse_csv(fixture(headers, list(reversed(wx("合成,\n商品")))))[0]
         self.assertEqual((r.item, r.cents), ("合成,\n商品", 1234))
 
+    def test_streaming_encoding_retry_and_malformed_last_byte(self):
+        for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+            with self.subTest(encoding=encoding):
+                data = b" " * 20000 + b"\r\n" + fixture(WX, wx("商品𠮷\r\n换行"), encoding=encoding)
+                # A UTF-8 BOM belongs at the beginning of the file.
+                if encoding == "utf-8-sig":
+                    data = b"\xef\xbb\xbf" + data.replace(b"\xef\xbb\xbf", b"")
+                self.assertEqual(app.parse_csv(data)[0].item, "商品𠮷\r\n换行")
+                self.wx.write_bytes(data + b"\xff")
+                with self.assertRaisesRegex(app.LedgerError, "编码"):
+                    app.export([self.wx], self.dest)
+                self.assertFalse(self.dest.exists())
+
+    def test_byte_limit_is_per_file_and_row_limit_is_combined(self):
+        first = fixture(WX, wx())
+        second = fixture(ALI, ali("买入", direction="支出"), footer=("共1笔",))
+        limit = max(len(first), len(second))
+        self.wx.write_bytes(first.ljust(limit, b"\n"))
+        self.ali.write_bytes(second.ljust(limit, b"\n"))
+        with mock.patch.object(app, "MAX_BYTES", limit), mock.patch.object(app, "MAX_ROWS", 2):
+            self.assertEqual(app.export([self.wx, self.ali], self.dest), [2, 0, 0])
+            self.ali.write_bytes(self.ali.read_bytes() + b"\n")
+            other = self.root / "超限.xlsx"
+            with self.assertRaisesRegex(app.LedgerError, "20 MiB"):
+                app.export([self.wx, self.ali], other)
+            self.assertFalse(other.exists())
+        self.ali.write_bytes(fixture(ALI, ali("买入"), ali("卖出", "A2")))
+        with mock.patch.object(app, "MAX_ROWS", 2):
+            for sources in ([self.wx, self.ali], [self.ali, self.wx]):
+                with self.assertRaisesRegex(app.LedgerError, "30,000"):
+                    app.export(sources, other)
+                self.assertFalse(other.exists())
+        self.assertFalse(list(self.root.glob("*.part")))
+
     def test_investment_directions_and_cents(self):
         words = ["基金买入", "卖出", "收益发放", "现金分红", "转换至"]
         directions = ["支出", "收入", "收入", "收入", "不计收支"]
@@ -132,6 +166,24 @@ class LedgerCases(unittest.TestCase):
         with self.assertRaises(app.LedgerError):
             app.export([self.wx], other)
         self.assertFalse(other.exists())
+
+    def test_exact_total_limit_and_display_widths(self):
+        rows = [wx(money="9999999999.99", serial=str(i)) for i in range(1000)]
+        self.wx.write_bytes(fixture(WX, *rows, wx(money="9.99", serial="last")))
+        self.assertEqual(app.export([self.wx], self.dest), [1001, 0, 0])
+        book = self.book()
+        self.assertEqual(book["按月汇总"]["E3"].value, -9999999999999.99)
+        for name, keys, width in (("明细", "IL", 21), ("按月汇总", "CDE", 25)):
+            for key in keys:
+                self.assertGreaterEqual(book[name].column_dimensions[key].width, width)
+                self.assertEqual(book[name][key + "2"].number_format, "#,##0.00")
+
+        self.wx.write_bytes(fixture(WX, *rows, wx(money="10.00", serial="last")))
+        overflow = self.root / "overflow.xlsx"
+        with self.assertRaisesRegex(app.LedgerError, "累计金额"):
+            app.export([self.wx], overflow)
+        self.assertFalse(overflow.exists())
+        self.assertFalse(list(self.root.glob("*.part")))
 
     def test_wechat_outside_special_rule(self):
         self.wx.write_bytes(fixture(WX, wx("现金分红", direction="其他"), wx("卖出", "W2")))
