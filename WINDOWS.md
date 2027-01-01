@@ -1,11 +1,32 @@
 # Windows x64 便携版
 
-便携版由本仓库源码手动构建，运行时无需另装 Python。历史下载的同名程序不会自动获得这些修复。仓库不存放生成的 EXE 和 ZIP，也不提供自动升级或签名。
+便携版由本仓库源码手动构建，运行时无需另装 Python。恢复包保存在仓库的 `recovery` 目录，含该次验收的便携程序和源码。程序未签名，不会自动升级。历史下载的同名程序不会自动获得这些修复。
+
+## 从仓库恢复
+
+从同一行下载 ZIP 和校验文件，保留原文件名，放在同一空目录。在该目录打开 PowerShell。
+
+| 来源 | 恢复包 | SHA-256 |
+| --- | --- | --- |
+| GitHub | [KeepAccounts-Recovery.zip](https://github.com/borisxxz/KeepAccounts_v2.0/raw/refs/heads/main/recovery/KeepAccounts-Recovery.zip) | [校验文件](https://github.com/borisxxz/KeepAccounts_v2.0/raw/refs/heads/main/recovery/KeepAccounts-Recovery.zip.sha256) |
+| CNB | [KeepAccounts-Recovery.zip](https://cnb.cool/boris007/boris007/KeepAccounts_v2.0/-/git/raw/main/recovery/KeepAccounts-Recovery.zip) | [校验文件](https://cnb.cool/boris007/boris007/KeepAccounts_v2.0/-/git/raw/main/recovery/KeepAccounts-Recovery.zip.sha256) |
+
+```powershell
+$name = 'KeepAccounts-Recovery.zip'
+$expected = ((Get-Content -LiteralPath "$name.sha256" -Raw -ErrorAction Stop) -split '\s+')[0]
+if ((Get-FileHash -LiteralPath $name -Algorithm SHA256 -ErrorAction Stop).Hash -ne $expected) {
+    throw '恢复包与校验文件不一致，请停止解压并核对来源。'
+}
+if (Test-Path -LiteralPath '.\Restored') { throw 'Restored 已存在，请先换到空目录。' }
+Expand-Archive -LiteralPath $name -DestinationPath '.\Restored' -ErrorAction Stop
+```
+
+解压后打开 `Restored\KeepAccounts` 运行程序。维护项目时读 `Restored\source\项目交接.md`。恢复包未包含个人账本、模板或 Git 历史，若要查看提交历史请另外克隆仓库。
 
 ## 使用已核验的本地包
 
-1. 只使用可信来源的构建。在 PowerShell 中运行 `Get-FileHash .\KeepAccounts-Windows-x64.zip -Algorithm SHA256`，与构建结束时保存的摘要核对。摘要只能核对文件是否一致。
-2. 将 ZIP 整体解压到一个空的本地文件夹，打开其中的 `KeepAccounts` 目录。不要把文件混入历史程序目录。保留 `_internal`、两份启动程序、说明和许可证。若系统提示来源异常，请先核查来源，不要关闭安全检查。
+1. 只使用可信来源的构建。恢复包按上文校验并解压。自行构建的便携包可用 `Get-FileHash .\KeepAccounts-Windows-x64.zip -Algorithm SHA256` 与构建结束时保存的摘要核对。摘要只能核对文件是否一致。
+2. 自行构建的 ZIP 也要整体解压到空目录。打开其中的 `KeepAccounts` 目录，不要把文件混入历史程序目录。保留 `_internal`、两份启动程序、说明和许可证。若系统提示来源异常，请先核查来源，不要关闭安全检查。
 3. 双击 `KeepAccounts.exe` 生成本批独立汇总。要续写原有模板，请双击 `KeepAccounts-Template.exe`，选择 CSV 后再选择只读的 v2.0 源数据模板，并为副本指定新文件。两个文件使用同一套程序，按文件名选择入口，请勿重命名。
 4. 初次选文件时从程序所在目录开始。选择 CSV 后，后续窗口以第一份 CSV 所在目录为起点。取消任一步就会退出。已有输出不会被替换，重试前请换用新文件名。请将私人账单、模板和结果存放在程序、仓库和公共同步目录以外。
 5. 按照[账单格式和核对方法](OFFLINE.md)核对结果。工作簿未加密，模板副本仍包含历史数据。不要把私人文件连同程序一起分享。

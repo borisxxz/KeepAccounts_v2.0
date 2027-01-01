@@ -4,6 +4,7 @@
 __pycache__/
 *.exe
 *.zip
+!/recovery/KeepAccounts-Recovery.zip
 /build/
 /dist/
 /.venv/

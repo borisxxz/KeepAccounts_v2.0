@@ -2,11 +2,15 @@
 
 离线整理微信和支付宝个人账单。程序按表头读取 CSV，保留原始账单，始终写入一个尚不存在的 Excel 文件。选择任一步骤取消即可退出。
 
-**请使用本仓库的 Python 入口，或用本仓库源码构建的 [Windows x64 便携版](WINDOWS.md)。** 历史 `KeepAccounts.exe` 仍可能写回原账本或在取消后陷入等待，本次没有更新旧安装包或第三方下载文件。不要只凭文件名判断程序是否安全，也不要用旧程序打开唯一的源数据文件。
+**Windows x64 恢复包**　[从 GitHub 下载](https://github.com/borisxxz/KeepAccounts_v2.0/raw/refs/heads/main/recovery/KeepAccounts-Recovery.zip) · [从 CNB 下载](https://cnb.cool/boris007/boris007/KeepAccounts_v2.0/-/git/raw/main/recovery/KeepAccounts-Recovery.zip) · [校验和使用说明](WINDOWS.md)
+
+解压一次即可使用。打开 `KeepAccounts` 运行程序，或到 `source` 查看源码、测试、项目交接和验收报告。恢复包不含账单、工作簿和 Git 历史。换电脑前请另行备份自己的 CSV、模板、账本和分类结果。
+
+历史 `KeepAccounts.exe` 仍可能写回原账本或在取消后陷入等待。本次没有更新旧安装包或第三方下载文件。不要只凭文件名判断程序是否安全，也不要用旧程序打开唯一的源数据文件。
 
 ## 选择导入方式
 
-已有自行构建并校验的便携包时，解压到空目录。双击 `KeepAccounts.exe` 生成独立汇总，或双击 `KeepAccounts-Template.exe` 生成模板副本。两者都需要同目录的 `_internal` 文件夹。
+将已校验的恢复包或自行构建的便携包解压到空目录。双击 `KeepAccounts.exe` 生成独立汇总，或双击 `KeepAccounts-Template.exe` 生成模板副本。两者都需要同目录的 `_internal` 文件夹。
 
 使用 Python 源码时，请准备 Python 3.10 或更新版本，以及 openpyxl 3.1 系列。使用文件窗口还需具备 Tk。建议先将个人数据和输出目录放在仓库及公开同步目录以外。
 

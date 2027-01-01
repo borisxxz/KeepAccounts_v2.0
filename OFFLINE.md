@@ -4,7 +4,7 @@
 
 ## 开始使用
 
-Windows x64 还可以使用[自行构建的便携版](WINDOWS.md)。本页的 `python keep_accounts_offline.py` 对应 `.\KeepAccounts.exe`，`python KeepAccounts_v2.0.py` 对应 `.\KeepAccounts-Template.exe`。使用相同的参数、格式和核对规则。旧下载文件没有这一保护。
+Windows x64 还可以使用[恢复包中的程序或自行构建的便携版](WINDOWS.md)。本页的 `python keep_accounts_offline.py` 对应 `.\KeepAccounts.exe`，`python KeepAccounts_v2.0.py` 对应 `.\KeepAccounts-Template.exe`。使用相同的参数、格式和核对规则。旧下载文件没有这一保护。
 
 在本机备好 Python 3.10 或更高版本和 openpyxl 3.1 系列。经验证的组合为 Python 3.14.3 与 openpyxl 3.1.5。文件选择窗口还需要 Tk。程序不会安装依赖、登录账户或发送账单。
 
